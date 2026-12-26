@@ -7,8 +7,11 @@ import re
 from datetime import timedelta
 from typing import Any
 
+from homeassistant.components import persistent_notification
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .api import MikrotikApiClient
@@ -20,10 +23,11 @@ from .const import (
     ATTR_NAME,
     ATTR_VENDOR,
     CATCHALL_COMMENT,
-    DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     EVENT_NEW_DEVICE,
 )
+
+from .exceptions import ApiError, CannotConnect, InvalidAuth
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,6 +50,8 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self,
         hass: HomeAssistant,
         api: MikrotikApiClient,
+        entry: ConfigEntry,
+        scan_interval: int,
     ) -> None:
         """Initialize the coordinator."""
 
@@ -53,10 +59,16 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             name=DOMAIN,
-            update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
+            config_entry=entry,
+            update_interval=timedelta(seconds=scan_interval),
         )
 
         self.api = api
+
+        # Set once the catch-all (strict mode) rule has been seen, so a
+        # later disappearance can be reported instead of going unnoticed.
+        self._strict_seen = False
+        self._strict_alerted = False
 
         # MAC addresses we have already notified about, so we don't spam
         # the event bus on every poll while a device is still pending
@@ -85,8 +97,13 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch registration table, access list, and new log entries."""
 
-        registration = await self.api.registration_table()
-        access_list = await self.api.get_access_list()
+        try:
+            registration = await self.api.registration_table()
+            access_list = await self.api.get_access_list()
+        except InvalidAuth as err:
+            raise ConfigEntryAuthFailed("Invalid RouterOS credentials") from err
+        except (CannotConnect, ApiError) as err:
+            raise UpdateFailed(f"RouterOS request failed: {err}") from err
 
         # DHCP leases + ARP table are only used to extend device_tracker
         # coverage to wired/LAN clients (phones, tablets, laptops) that
@@ -144,6 +161,8 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             entry.get("comment") == CATCHALL_COMMENT for entry in access_list
         )
 
+        self._check_catchall_still_present(strict_mode)
+
         seen_macs: set[str] = {
             entry.get("mac-address", "").lower()
             for entry in registration
@@ -189,11 +208,11 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # seconds while undecided.
                 try:
                     await self.api.disconnect(mac)
-                except Exception:  # noqa: BLE001
+                except Exception as err:  # noqa: BLE001
                     # Already gone by the time we tried, or a
-                    # transient API error - nothing to do here, the
-                    # next poll will try again if it's still there.
-                    pass
+                    # transient API error - the next poll will try
+                    # again if it's still there.
+                    _LOGGER.debug("Could not disconnect %s: %s", mac, err)
         elif self._baseline is None:
             # First poll ever, strict mode not enabled yet: everything
             # currently connected is considered "already known", not a
@@ -272,6 +291,42 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 mac: ts.isoformat() for mac, ts in self._lan_first_seen.items()
             },
         }
+
+    def _check_catchall_still_present(self, strict_mode: bool) -> None:
+        """Warn if strict mode was on and the catch-all rule vanished.
+
+        Without the catch-all rule the router accepts every device that
+        knows the WiFi password. The rule can disappear if it is deleted
+        by hand or an API call fails half-way, and nothing else would
+        tell you. Strict mode is NOT re-enabled automatically, because
+        removing the rule by hand is also the (only) way to turn strict
+        mode off on purpose.
+        """
+
+        if strict_mode:
+            self._strict_seen = True
+            self._strict_alerted = False
+            return
+
+        if not self._strict_seen or self._strict_alerted:
+            return
+
+        self._strict_alerted = True
+
+        _LOGGER.warning(
+            "Catch-all reject rule is missing on %s - strict mode is OFF",
+            self.api._base_url,  # noqa: SLF001
+        )
+
+        persistent_notification.async_create(
+            self.hass,
+            "The catch-all reject rule (comment `ha_catchall_reject`) is "
+            "no longer in the WiFi access list, so unapproved devices are "
+            "not blocked any more. If this was not intentional, run the "
+            "`mikrotik_wifi_approval.enable_strict_mode` action.",
+            title="MikroTik WiFi Approval: strict mode is off",
+            notification_id=f"{DOMAIN}_catchall_missing_{id(self)}",
+        )
 
     async def _notify_pending(
         self,

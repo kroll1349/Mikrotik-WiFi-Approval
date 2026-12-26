@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 import aiohttp
@@ -14,6 +16,10 @@ from .exceptions import (
 )
 from .oui import lookup_vendor as _lookup_vendor
 
+_LOGGER = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
+
 
 class MikrotikApiClient:
     """MikroTik RouterOS REST API client."""
@@ -25,6 +31,7 @@ class MikrotikApiClient:
         password: str,
         session: aiohttp.ClientSession,
         use_ssl: bool = False,
+        verify_ssl: bool = True,
     ) -> None:
         """Initialize API client."""
 
@@ -33,6 +40,10 @@ class MikrotikApiClient:
         self._base_url = f"{protocol}://{host}/rest"
 
         self._session = session
+
+        # ssl=None -> default verification; ssl=False -> accept the
+        # router's self-signed certificate (still encrypted).
+        self._ssl: bool | None = None if verify_ssl else False
 
         self._auth = aiohttp.BasicAuth(
             login=username,
@@ -55,6 +66,8 @@ class MikrotikApiClient:
                 url,
                 auth=self._auth,
                 json=payload,
+                timeout=REQUEST_TIMEOUT,
+                ssl=self._ssl,
             ) as response:
 
                 if response.status == 401:
@@ -62,7 +75,7 @@ class MikrotikApiClient:
 
                 if response.status >= 400:
                     raise ApiError(
-                        f"HTTP {response.status}: {await response.text()}"
+                        f"HTTP {response.status}: {(await response.text())[:200]}"
                     )
 
                 if response.content_type == "application/json":
@@ -70,7 +83,7 @@ class MikrotikApiClient:
 
                 return await response.text()
 
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             raise CannotConnect() from err
 
     # --------------------------------------------------------
@@ -97,6 +110,53 @@ class MikrotikApiClient:
             "/interface/wifi/access-list",
         )
 
+    async def _set_decision(
+        self,
+        mac: str,
+        action: str,
+        comment: str,
+    ) -> dict[str, Any]:
+        """Replace any earlier decision for this MAC with a new one.
+
+        RouterOS evaluates access-list rules top to bottom, so a stale
+        'accept' rule above a new 'reject' (or the reverse) would make
+        the new decision silently ineffective. Existing rules for the
+        MAC are removed first and their comment is kept when the caller
+        does not supply a new one.
+        """
+
+        mac_lower = mac.lower()
+        kept_comment = comment
+
+        for entry in await self.get_access_list():
+            if entry.get("comment") == CATCHALL_COMMENT:
+                continue
+
+            if entry.get("mac-address", "").lower() != mac_lower:
+                continue
+
+            if not kept_comment:
+                kept_comment = entry.get("comment", "")
+
+            await self._request(
+                "DELETE",
+                f"/interface/wifi/access-list/{entry['.id']}",
+            )
+
+        result = await self._request(
+            "PUT",
+            "/interface/wifi/access-list",
+            {
+                "mac-address": mac,
+                "action": action,
+                "comment": kept_comment,
+            },
+        )
+
+        await self.bump_catchall()
+
+        return result
+
     async def approve(
         self,
         mac: str,
@@ -104,19 +164,7 @@ class MikrotikApiClient:
     ) -> dict[str, Any]:
         """Approve WiFi device."""
 
-        result = await self._request(
-            "PUT",
-            "/interface/wifi/access-list",
-            {
-                "mac-address": mac,
-                "action": "accept",
-                "comment": comment,
-            },
-        )
-
-        await self.bump_catchall()
-
-        return result
+        return await self._set_decision(mac, "accept", comment)
 
     async def reject(
         self,
@@ -125,19 +173,7 @@ class MikrotikApiClient:
     ) -> dict[str, Any]:
         """Reject WiFi device."""
 
-        result = await self._request(
-            "PUT",
-            "/interface/wifi/access-list",
-            {
-                "mac-address": mac,
-                "action": "reject",
-                "comment": comment,
-            },
-        )
-
-        await self.bump_catchall()
-
-        return result
+        return await self._set_decision(mac, "reject", comment)
 
     async def delete_access(
         self,
@@ -291,27 +327,48 @@ class MikrotikApiClient:
         return None
 
     async def bump_catchall(self) -> None:
-        """Re-create the catch-all reject rule so it stays the LAST rule.
+        """Make sure the catch-all reject rule is the LAST rule.
 
-        RouterOS access-list rules are evaluated top to bottom, and newly
-        added rules are appended at the end. Whenever we add a new
-        accept/reject rule for a specific MAC, the catch-all rule (if it
-        exists) must be deleted and re-added so it remains last.
+        RouterOS access-list rules are evaluated top to bottom and new
+        rules are appended at the end, so after adding a rule for a
+        specific MAC the catch-all must be moved below it. The new
+        catch-all is created FIRST and the old one deleted afterwards,
+        so there is never a moment without a catch-all (the old
+        delete-then-create order left a window in which unapproved
+        devices were accepted, and lost strict mode completely if the
+        second call failed).
 
-        No-op if strict mode hasn't been enabled yet (no catch-all rule).
+        No-op if strict mode is not enabled (no catch-all rule) or the
+        catch-all is already last.
         """
 
-        existing = await self._find_catchall()
+        entries = await self.get_access_list()
 
-        if existing is None:
+        old = [e for e in entries if e.get("comment") == CATCHALL_COMMENT]
+
+        if not old:
             return
 
-        await self._request(
-            "DELETE",
-            f"/interface/wifi/access-list/{existing['.id']}",
-        )
+        if len(old) == 1 and entries[-1].get(".id") == old[0].get(".id"):
+            return
+
+        await self._replace_catchall(old)
+
+    async def _replace_catchall(self, old: list[dict[str, Any]]) -> None:
+        """Create a fresh catch-all, then remove the previous ones."""
 
         await self._create_catchall()
+
+        for entry in old:
+            try:
+                await self._request(
+                    "DELETE",
+                    f"/interface/wifi/access-list/{entry['.id']}",
+                )
+            except ApiError as err:
+                # Leaving a duplicate catch-all is harmless; leaving the
+                # network without one is not.
+                _LOGGER.warning("Could not remove old catch-all rule: %s", err)
 
     async def _create_catchall(self) -> None:
         """Create the tagged catch-all reject rule.
@@ -352,15 +409,11 @@ class MikrotikApiClient:
 
         await self.approve_all_current()
 
-        existing = await self._find_catchall()
+        entries = await self.get_access_list()
 
-        if existing is not None:
-            await self._request(
-                "DELETE",
-                f"/interface/wifi/access-list/{existing['.id']}",
-            )
+        old = [e for e in entries if e.get("comment") == CATCHALL_COMMENT]
 
-        await self._create_catchall()
+        await self._replace_catchall(old)
 
     async def approve_all_current(self) -> int:
         """Add an explicit 'accept' rule for every currently connected
@@ -427,9 +480,12 @@ class MikrotikApiClient:
         )
 
     async def get_logs(self) -> list[dict[str, Any]]:
-        """Return current system log entries."""
+        """Return current system log entries (id + message only)."""
 
-        return await self._request("GET", "/log")
+        try:
+            return await self._request("GET", "/log?.proplist=.id,message")
+        except ApiError:
+            return await self._request("GET", "/log")
 
     # --------------------------------------------------------
     # Generic

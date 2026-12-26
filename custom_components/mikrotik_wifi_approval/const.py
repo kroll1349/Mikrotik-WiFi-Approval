@@ -9,10 +9,21 @@ MANUFACTURER = "MikroTik"
 DEFAULT_NAME = "MikroTik WiFi Approval"
 
 DEFAULT_SCAN_INTERVAL = 5
+MIN_SCAN_INTERVAL = 3
+MAX_SCAN_INTERVAL = 300
+
+# Plain HTTP stays the default for backwards compatibility; the router
+# must have a certificate on www-ssl before use_ssl can be turned on.
+DEFAULT_USE_SSL = False
+# Routers normally use a self-signed certificate, so do not verify it by default.
+DEFAULT_VERIFY_SSL = False
 
 CONF_HOST = "host"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
+CONF_USE_SSL = "use_ssl"
+CONF_VERIFY_SSL = "verify_ssl"
+CONF_SCAN_INTERVAL = "scan_interval"
 CONF_NOTIFY_SERVICE = "notify_service"
 CONF_WIFI_SENSOR = "wifi_sensor"
 

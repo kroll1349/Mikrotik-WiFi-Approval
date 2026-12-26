@@ -38,13 +38,15 @@ These are real firmware quirks discovered by trial and error, not implementation
    Otherwise the CAP keeps running its own local config, and the access-list rules you manage from the integration never apply to clients connected through it.
 3. **Detection of blocked connection attempts relies on log text matching.** A device rejected at the access-list level never appears in `registration-table` — the only trace is a log line like `connection rejected, forbidden by access-list`. The integration polls `/rest/log`, filters on that exact substring, and extracts the MAC with a regex. If your firmware logs a different message, detection silently does nothing (no error, just no notifications) until the wording is adjusted in `coordinator.py`.
 4. **Active-kick backstop.** Because of the two issues above (and because MikroTik's own enforcement wasn't 100% reliable across CAP handoffs during testing), the integration also actively force-disconnects any unapproved device it finds already connected, on every ~5 second poll. This means a device that manages to slip past the access-list will only stay connected for a few seconds before being kicked, rather than being blocked instantly and permanently — treat this as a backstop, not a hard guarantee.
-5. **No automated tests, no config-flow validation of RouterOS version/package.** Setup errors currently surface as generic Home Assistant "unknown error" messages rather than clear diagnostics.
+5. **A device's earlier decision is replaced, not stacked.** `approve` and `reject` remove any existing rule for that MAC first (keeping its comment), so a later decision always wins.
+6. **The `wifi,debug` logging rule shares the router's memory log** with everything else, which can push older system and PPPoE messages out of the 1000-line buffer. Give it its own `memory` action with a larger buffer if you need that history.
+7. **No automated tests, no config-flow validation of RouterOS version/package.** Setup errors currently surface as generic Home Assistant "unknown error" messages rather than clear diagnostics.
 
 ## Requirements
 
 - A MikroTik router running RouterOS 7.x with the `/interface/wifi` (wifi-qcom) package.
 - RouterOS REST API enabled (`/ip/service enable www` or `www-ssl`), reachable from Home Assistant.
-- A RouterOS user with API/REST permissions (`read`, `write`, `api`, `rest-api` policies at minimum).
+- A **dedicated** RouterOS user for Home Assistant (not an administrator account) with only the `read`, `write`, `api`, `rest-api` and `test` policies, restricted to Home Assistant's IP with the user's `address=` field. See [Security](#security).
 - Home Assistant with HACS installed, for the integration.
 - Home Assistant Companion app on at least one phone, for push notifications.
 
@@ -85,6 +87,19 @@ This approves everything currently connected, then adds the catch-all reject rul
 | `mikrotik_wifi_approval.make_static` | Convert a device's DHCP lease to static. |
 | `mikrotik_wifi_approval.approve_all_current` | Bulk-approve everything currently connected. |
 | `mikrotik_wifi_approval.enable_strict_mode` | Bulk-approve + enable the catch-all reject rule. |
+
+## Security
+
+- **Use a dedicated, least-privilege RouterOS user.** The integration only needs the WiFi access-list, registration-table, DHCP leases, ARP, bridge hosts, the log and the logging rules. Create a group such as `ha-wifi` with `read,write,api,rest-api,test` (and **no** `policy`, `password`, `sensitive`, `reboot`, `ssh`, `ftp`, `winbox`) and a user in it with `address=<Home Assistant IP>/32`. If Home Assistant is ever compromised, that is all an attacker gets.
+- **Prefer HTTPS.** By default the REST API is reached over plain HTTP and the password travels unencrypted on your LAN. Assign a certificate to the `www-ssl` service on the router, then enable *Use HTTPS* (and leave *Verify the HTTPS certificate* off for a self-signed certificate) under **Configure** on the integration.
+- **The services are admin-only.** `approve`, `reject`, `disconnect`, `make_static`, `approve_all_current` and `enable_strict_mode` are refused when called on behalf of a non-administrator user. Automations and scripts are unaffected.
+- **Strict mode is monitored.** If the catch-all rule disappears while strict mode was on, a persistent notification is raised. Strict mode is not re-enabled automatically, because deleting the rule is also how you turn it off on purpose.
+- **MAC filtering is not authentication.** MAC addresses are visible over the air and can be copied, and devices with a randomised ("private") MAC change address. Treat approval as a convenience and an alarm, and use WPA3 or per-device passphrases on the router for real protection.
+- **Vendor lookup** sends only the first three octets (the OUI) of a device's MAC to `api.macvendors.com`; results and failures are cached.
+
+## Options
+
+After setup, **Configure** on the integration lets you change the polling interval (3-300 s, default 5), enable HTTPS and choose whether its certificate is verified. When RouterOS rejects the saved credentials, Home Assistant asks you to re-authenticate instead of failing silently.
 
 ## Troubleshooting
 
