@@ -30,9 +30,12 @@ blueprint:
       name: Known devices (optional)
       description: >-
         YAML mapping of MAC address to a friendly name, so recognized phones
-        show a name instead of just a MAC. Example:
-        "AA:BB:CC:DD:EE:FF: Telefon Ana". One per line. Leave empty if you
-        don't want named lookups.
+        show a name instead of just a MAC. One per line, MAC in quotes
+        (an unquoted MAC made only of digits, such as 11:22:33:44:55:66, is
+        read by YAML as a number). Upper or lower case, ":" or "-" are all
+        accepted. Example:
+        "AA:BB:CC:DD:EE:FF": Telefon Ana
+        Leave empty if you don't want named lookups.
       default: ""
       selector:
         text:
@@ -72,14 +75,22 @@ action:
       notify_devices: !input notify_devices
       notify_title: !input title
       known_devices: !input known_devices
-      known_devices_map: "{{ (known_devices | from_yaml) if known_devices | trim != '' else {} }}"
+      # MAC keys normalised to UPPER-CASE with ":" so lookups do not depend on
+      # how the MAC was typed (or how the router / the notification wrote it).
+      known_devices_map: >-
+        {%- set src = (known_devices | from_yaml) if known_devices | trim != '' else {} -%}
+        {%- set ns = namespace(m={}) -%}
+        {%- for k, v in (src.items() if src is mapping else []) -%}
+          {%- set ns.m = dict(ns.m, **{(k | string | upper | replace('-', ':')): v}) -%}
+        {%- endfor -%}
+        {{ ns.m }}
       pending_sensor: !input pending_sensor
   - choose:
       # --- Branch 1: a new/unapproved device was detected ---
       - conditions: "{{ trigger.id == 'new_device' }}"
         sequence:
           - variables:
-              mac: "{{ trigger.event.data.mac }}"
+              mac: "{{ trigger.event.data.mac | upper }}"
               vendor: "{{ trigger.event.data.vendor }}"
               device_name: >-
                 {{ known_devices_map.get(mac, vendor if vendor else 'Dispozitiv necunoscut') }}
@@ -87,6 +98,7 @@ action:
               for_each: "{{ notify_devices }}"
               sequence:
                 - service: "{{ 'notify.mobile_app_' + (device_attr(repeat.item, 'name') | slugify) }}"
+                  continue_on_error: true
                   data:
                     title: "{{ notify_title }}: {{ device_name }}"
                     message: >
@@ -132,11 +144,13 @@ action:
               sequence:
                 # Clear the sticky notification (same tag used above).
                 - service: "{{ 'notify.mobile_app_' + (device_attr(repeat.item, 'name') | slugify) }}"
+                  continue_on_error: true
                   data:
                     message: "clear_notification"
                     data:
                       tag: "mikrotik_{{ raw_mac }}"
                 - service: "{{ 'notify.mobile_app_' + (device_attr(repeat.item, 'name') | slugify) }}"
+                  continue_on_error: true
                   data:
                     message: >
                       {% if is_approve %}✅ Acceptat de admin: {{ device_name }}{% else %}❌ Respins de admin: {{ device_name }}{% endif %}
