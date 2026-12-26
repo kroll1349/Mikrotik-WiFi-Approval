@@ -36,11 +36,11 @@ These are real firmware quirks discovered by trial and error, not implementation
    /interface/wifi set wifi1,wifi2 configuration.manager=capsman-or-local
    ```
    Otherwise the CAP keeps running its own local config, and the access-list rules you manage from the integration never apply to clients connected through it.
-3. **Detection of blocked connection attempts relies on log text matching.** A device rejected at the access-list level never appears in `registration-table` — the only trace is a log line like `connection rejected, forbidden by access-list`. The integration polls `/rest/log`, filters on that exact substring, and extracts the MAC with a regex. If your firmware logs a different message, detection silently does nothing (no error, just no notifications) until the wording is adjusted in `coordinator.py`.
+3. **Detection of blocked connection attempts relies on log text matching.** A device rejected at the access-list level never appears in `registration-table` — the only trace is a log line like `connection rejected, forbidden by access-list`. The integration polls `/rest/log`, filters on that substring, and extracts the MAC with a regex. Only log lines newer than the last one already seen are processed (the history present at startup is skipped), and a device that has not retried for 10 minutes drops off the pending list. If your firmware logs a different message, detection silently does nothing (no error, just no notifications) until the wording is adjusted in `coordinator.py`.
 4. **Active-kick backstop.** Because of the two issues above (and because MikroTik's own enforcement wasn't 100% reliable across CAP handoffs during testing), the integration also actively force-disconnects any unapproved device it finds already connected, on every ~5 second poll. This means a device that manages to slip past the access-list will only stay connected for a few seconds before being kicked, rather than being blocked instantly and permanently — treat this as a backstop, not a hard guarantee.
 5. **A device's earlier decision is replaced, not stacked.** `approve` and `reject` remove any existing rule for that MAC first (keeping its comment), so a later decision always wins.
 6. **The `wifi,debug` logging rule shares the router's memory log** with everything else, which can push older system and PPPoE messages out of the 1000-line buffer. Give it its own `memory` action with a larger buffer if you need that history.
-7. **No automated tests, no config-flow validation of RouterOS version/package.** Setup errors currently surface as generic Home Assistant "unknown error" messages rather than clear diagnostics.
+7. **No automated tests in the repository, no config-flow validation of RouterOS version/package.** Setup errors currently surface as generic Home Assistant "unknown error" messages rather than clear diagnostics.
 
 ## Requirements
 
@@ -79,6 +79,8 @@ This approves everything currently connected, then adds the catch-all reject rul
 
 ## Services
 
+The `mac` field of every service accepts `AA:BB:CC:DD:EE:FF`, `aa-bb-cc-dd-ee-ff` or `aabbccddeeff` in any case; it is normalised to upper-case with colons. Multicast, broadcast and all-zero addresses are rejected, and `comment` is limited to 255 printable characters.
+
 | Service | Description |
 |---|---|
 | `mikrotik_wifi_approval.approve` | Add a MAC to the access list with `action=accept`. |
@@ -87,6 +89,10 @@ This approves everything currently connected, then adds the catch-all reject rul
 | `mikrotik_wifi_approval.make_static` | Convert a device's DHCP lease to static. |
 | `mikrotik_wifi_approval.approve_all_current` | Bulk-approve everything currently connected. |
 | `mikrotik_wifi_approval.enable_strict_mode` | Bulk-approve + enable the catch-all reject rule. |
+
+## Blueprint notes
+
+In `known_devices` the MAC keys are matched case-insensitively (`-` and `:` both work). Put each MAC in quotes: an unquoted all-digit MAC such as `11:22:33:44:55:66` is read by YAML as a number. A failing notify service for one phone no longer stops the other phones.
 
 ## Security
 

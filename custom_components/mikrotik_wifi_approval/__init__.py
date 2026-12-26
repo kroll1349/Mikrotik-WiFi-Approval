@@ -35,6 +35,7 @@ from .const import (
 )
 from .coordinator import MikrotikWifiCoordinator
 from .exceptions import ApiError
+from .mac import clean_comment, normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,14 +52,14 @@ SERVICES = (
 
 SERVICE_MAC_SCHEMA = vol.Schema(
     {
-        vol.Required(ATTR_MAC): str,
-        vol.Optional(ATTR_COMMENT, default=""): str,
+        vol.Required(ATTR_MAC): normalize_mac,
+        vol.Optional(ATTR_COMMENT, default=""): clean_comment,
     }
 )
 
 SERVICE_MAC_ONLY_SCHEMA = vol.Schema(
     {
-        vol.Required(ATTR_MAC): str,
+        vol.Required(ATTR_MAC): normalize_mac,
     }
 )
 

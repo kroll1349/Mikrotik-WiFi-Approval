@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from datetime import timedelta
 from typing import Any
 
@@ -28,20 +27,9 @@ from .const import (
 )
 
 from .exceptions import ApiError, CannotConnect, InvalidAuth
+from .logtracker import RejectedAttemptTracker
 
 _LOGGER = logging.getLogger(__name__)
-
-MAC_RE = re.compile(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
-
-# Heuristics for recognizing a connection-attempt log line. RouterOS
-# wording can differ slightly between firmware versions, so this is
-# intentionally loose - if it misses lines on your router, share a
-# sample log line so the pattern can be tightened.
-ATTEMPT_KEYWORDS = (
-    "connection rejected",
-    "forbidden by access-list",
-)
-
 
 class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Poll RouterOS and detect new/unapproved WiFi clients."""
@@ -82,9 +70,10 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # relevant before strict mode / the catch-all rule is enabled.)
         self._baseline: set[str] | None = None
 
-        # Highest RouterOS log ".id" (hex, monotonically increasing)
-        # already processed, so we don't reprocess old log lines.
-        self._last_log_id: int = -1
+        # Connection attempts rejected by the access list, read from the
+        # router log (only new log lines are processed, and a device drops
+        # off the pending list once it stops retrying).
+        self._rejected = RejectedAttemptTracker()
 
         # RouterOS doesn't track "how long has this wired client been
         # connected" anywhere - the bridge host table only shows current
@@ -247,32 +236,26 @@ class MikrotikWifiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug("Fetched %d log entries", len(log_entries))
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Failed to fetch RouterOS logs: %s", err)
-                log_entries = []
+                log_entries = None
 
-            seen_in_log: set[str] = set()
+            if log_entries is not None:
+                active, expired = self._rejected.poll(log_entries, decided_macs)
 
-            for entry in log_entries:
-                message = entry.get("message", "")
+                # A device that stopped trying is forgotten, so its next
+                # attempt notifies again instead of staying silent forever.
+                self._known_pending.difference_update(expired)
 
-                if not any(kw in message.lower() for kw in ATTEMPT_KEYWORDS):
-                    continue
+                listed = {p[ATTR_MAC].lower() for p in pending}
 
-                match = MAC_RE.search(message)
+                for mac in active:
+                    if mac.lower() in listed:
+                        continue
 
-                if not match:
-                    continue
-
-                mac = match.group(1)
-                mac_lower = mac.lower()
-
-                if mac_lower in decided_macs or mac_lower in seen_in_log:
-                    continue
-
-                seen_in_log.add(mac_lower)
-
-                await self._notify_pending(
-                    pending, mac=mac, interface=None, ip=None, comment=""
-                )
+                    await self._notify_pending(
+                        pending, mac=mac, interface=None, ip=None, comment=""
+                    )
+        else:
+            self._rejected.reset()
 
         # A MAC that has been decided (approved/rejected) no longer
         # needs to be remembered - if it's later removed from the
