@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.service import async_register_admin_service
 
 from .api import MikrotikApiClient
 from .const import (
@@ -15,7 +18,13 @@ from .const import (
     ATTR_MAC,
     CONF_HOST,
     CONF_PASSWORD,
+    CONF_SCAN_INTERVAL,
+    CONF_USE_SSL,
     CONF_USERNAME,
+    CONF_VERIFY_SSL,
+    DEFAULT_SCAN_INTERVAL,
+    DEFAULT_USE_SSL,
+    DEFAULT_VERIFY_SSL,
     DOMAIN,
     SERVICE_APPROVE,
     SERVICE_APPROVE_ALL_CURRENT,
@@ -27,7 +36,18 @@ from .const import (
 from .coordinator import MikrotikWifiCoordinator
 from .exceptions import ApiError
 
+_LOGGER = logging.getLogger(__name__)
+
 PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+SERVICES = (
+    SERVICE_APPROVE,
+    SERVICE_REJECT,
+    SERVICE_DISCONNECT,
+    SERVICE_MAKE_STATIC,
+    SERVICE_APPROVE_ALL_CURRENT,
+    SERVICE_ENABLE_STRICT_MODE,
+)
 
 SERVICE_MAC_SCHEMA = vol.Schema(
     {
@@ -41,6 +61,12 @@ SERVICE_MAC_ONLY_SCHEMA = vol.Schema(
         vol.Required(ATTR_MAC): str,
     }
 )
+
+
+def _option(entry: ConfigEntry, key: str, default):
+    """Return a setting, preferring options over the initial entry data."""
+
+    return entry.options.get(key, entry.data.get(key, default))
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -61,17 +87,26 @@ async def async_setup_entry(
         username=entry.data[CONF_USERNAME],
         password=entry.data[CONF_PASSWORD],
         session=session,
+        use_ssl=_option(entry, CONF_USE_SSL, DEFAULT_USE_SSL),
+        verify_ssl=_option(entry, CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL),
     )
 
-    coordinator = MikrotikWifiCoordinator(hass, api)
+    coordinator = MikrotikWifiCoordinator(
+        hass,
+        api,
+        entry,
+        int(_option(entry, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)),
+    )
 
     try:
         await api.ensure_logging_rule()
-    except Exception:  # noqa: BLE001
+    except Exception as err:  # noqa: BLE001
         # Non-fatal: strict-mode log-based detection just won't work
         # until the logging rule can be created (e.g. permissions).
-        pass
+        _LOGGER.debug("Could not ensure the WiFi logging rule: %s", err)
 
+    # Raises ConfigEntryAuthFailed (starts the re-authentication flow) on
+    # bad credentials and ConfigEntryNotReady when the router is unreachable.
     await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})
@@ -101,6 +136,10 @@ async def async_unload_entry(
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id)
 
+        if not hass.data[DOMAIN]:
+            for service in SERVICES:
+                hass.services.async_remove(DOMAIN, service)
+
     return unload_ok
 
 
@@ -122,14 +161,20 @@ def _get_all_apis(hass: HomeAssistant) -> list[MikrotikApiClient]:
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
-    """Register the approve/reject/disconnect/make_static services."""
+    """Register the approve/reject/disconnect/make_static services.
+
+    These change who may join the WiFi, so they are registered as
+    admin-only services: a call made on behalf of a non-administrator
+    user (for example from a dashboard button) is refused. Automations
+    and scripts are not tied to a user and keep working.
+    """
 
     if hass.services.has_service(DOMAIN, SERVICE_APPROVE):
         return
 
     async def handle_approve(call: ServiceCall) -> None:
-        # Aplicăm pe toate routerele - device-ul poate roam între AX2 și
-        # AC2, deci vrem acces aprobat peste tot, nu doar pe unul.
+        # Apply to every router - a device can roam between AX2 and AC2,
+        # so the approval has to exist everywhere, not on just one.
         errors: list[str] = []
         for api in _get_all_apis(hass):
             try:
@@ -152,8 +197,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise ApiError("; ".join(errors))
 
     async def handle_disconnect(call: ServiceCall) -> None:
-        # Doar routerul pe care device-ul chiar e conectat acum are o
-        # intrare activă în registration-table - încercăm pe rând.
+        # Only the router the device is actually connected to has an
+        # active registration-table entry - try them in turn.
         last_error: Exception | None = None
         for api in _get_all_apis(hass):
             try:
@@ -183,30 +228,34 @@ def _async_register_services(hass: HomeAssistant) -> None:
         for api in _get_all_apis(hass):
             await api.enable_strict_mode()
 
-    hass.services.async_register(
-        DOMAIN, SERVICE_APPROVE, handle_approve, schema=SERVICE_MAC_SCHEMA
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_APPROVE, handle_approve, schema=SERVICE_MAC_SCHEMA
     )
-    hass.services.async_register(
-        DOMAIN, SERVICE_REJECT, handle_reject, schema=SERVICE_MAC_SCHEMA
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_REJECT, handle_reject, schema=SERVICE_MAC_SCHEMA
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_DISCONNECT,
         handle_disconnect,
         schema=SERVICE_MAC_ONLY_SCHEMA,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_MAKE_STATIC,
         handle_make_static,
         schema=SERVICE_MAC_ONLY_SCHEMA,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_APPROVE_ALL_CURRENT,
         handle_approve_all_current,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_ENABLE_STRICT_MODE,
         handle_enable_strict_mode,

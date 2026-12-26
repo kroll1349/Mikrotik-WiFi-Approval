@@ -3,9 +3,19 @@
     "step": {
       "user": {
         "title": "MikroTik WiFi Approval",
-        "description": "Connect to your MikroTik router.",
+        "description": "Connect to your MikroTik router. Use a dedicated RouterOS user with only the rights this integration needs (not an administrator account) and prefer HTTPS.",
         "data": {
           "host": "Host",
+          "username": "Username",
+          "password": "Password",
+          "use_ssl": "Use HTTPS (www-ssl)",
+          "verify_ssl": "Verify the HTTPS certificate"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate MikroTik",
+        "description": "RouterOS {host} rejected the saved credentials. Enter the current username and password.",
+        "data": {
           "username": "Username",
           "password": "Password"
         }
@@ -17,7 +27,24 @@
       "unknown": "Unknown error"
     },
     "abort": {
-      "already_configured": "Device already configured"
+      "already_configured": "Device already configured",
+      "reauth_successful": "Re-authentication was successful"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MikroTik WiFi Approval options",
+        "data": {
+          "scan_interval": "Polling interval (seconds)",
+          "use_ssl": "Use HTTPS (www-ssl)",
+          "verify_ssl": "Verify the HTTPS certificate"
+        },
+        "data_description": {
+          "use_ssl": "Requires a certificate assigned to the www-ssl service on the router.",
+          "verify_ssl": "Leave off for a self-signed router certificate."
+        }
+      }
     }
   }
 }
